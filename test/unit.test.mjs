@@ -531,6 +531,62 @@ test('a 3xx after following redirects counts as reachable', async () => {
   assert.equal(result.ok, true)
 })
 
+/**
+ * A Response with `status: 0`, which is what a request that never reached an origin
+ * gets — a DNS failure, a refused connection, a handshake that did not finish.
+ *
+ * Hand-built rather than `new Response('', { status: 0 })`: the fetch standard forbids
+ * a status outside 200-599, so Node throws on constructing it — which is exactly why
+ * this path is easy to leave untested. Only the members `probeUrl` touches are needed.
+ */
+function statusZeroResponse() {
+  return { status: 0, headers: { get: () => null }, text: async () => '' }
+}
+
+/**
+ * This is the bug that kept coming back. The Worker probe (`worker/src/probe.mjs`) was
+ * fixed for status 0 in commit 02eb758 and the whole thing was declared done — but this
+ * Node probe, which runs the `site_overseas`, `hrt_web`, `hrt_api`, `hrt_mcp` and
+ * `comments_api` rows, kept its `HTTP ${res.status}`, so `HTTP 000` reappeared on the
+ * page. The two probes are separate runtimes, so fixing one is not fixing the other;
+ * each suite now holds its own assertion.
+ */
+test('a fetch that never reached an origin is named, not reported as HTTP 0', async () => {
+  const result = await probeUrl('https://example.test/', {
+    fetchImpl: async () => statusZeroResponse(),
+  })
+  assert.equal(result.ok, false, 'status 0 is a failure')
+  assert.equal(result.statusCode, 0, 'the raw status is kept for the record')
+  assert.doesNotMatch(result.error, /\bHTTP\s+0+\b/, `must not read "HTTP 000": ${result.error}`)
+  assert.match(result.error, /no answer|unreachable|refused|not be reached/i)
+})
+
+test('a real status still reads as its own number', async () => {
+  const result = await probeUrl('https://example.test/', {
+    fetchImpl: async () => ({ status: 503 }),
+  })
+  assert.equal(result.error, 'HTTP 503')
+})
+
+/**
+ * `fetch` rejects with a `TypeError` whose message is the useless string "fetch failed";
+ * the reason — ENOTFOUND, ECONNREFUSED, a TLS error — is on `.cause`, which undici nests
+ * one level further. Reporting the outer message is `HTTP 000` in another spelling: true
+ * of every failed fetch and informative about none.
+ */
+test('a rejected fetch reports the underlying cause, not "fetch failed"', async () => {
+  const result = await probeUrl('https://example.test/', {
+    fetchImpl: async () => {
+      const err = new TypeError('fetch failed')
+      err.cause = Object.assign(new Error('getaddrinfo ENOTFOUND example.test'), { code: 'ENOTFOUND' })
+      throw err
+    },
+  })
+  assert.equal(result.ok, false)
+  assert.notEqual(result.error, 'fetch failed')
+  assert.match(result.error, /ENOTFOUND/)
+})
+
 // --- Cloudflare edge analytics ------------------------------------------------
 
 test('edge visits are summed per hostname, with the port stripped', () => {

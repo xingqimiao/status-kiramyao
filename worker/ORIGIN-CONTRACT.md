@@ -201,7 +201,15 @@ for entry in "${targets[@]}"; do
   [ "$status" != "000" ] && status_code="$status"
 
   ok=true ; error=""
-  if [ "$status" -lt 200 ] || [ "$status" -ge 400 ]; then
+  # `000` is curl's own code for a request that never reached an origin -- a DNS failure,
+  # a refused connection, a handshake that did not finish. It is not an HTTP status, and
+  # `HTTP 000` is what this branch used to write: the same string whatever the cause, and
+  # one no reader can look up. Same bug as `probeFresh` had, in a separate implementation
+  # -- a shell script cannot call that function, so the fix has to be written twice and
+  # held by a check on each side. Name what happened instead.
+  if [ "$status" = "000" ]; then
+    error="no answer from the origin — it refused the connection or could not be reached"
+  elif [ "$status" -lt 200 ] || [ "$status" -ge 400 ]; then
     error="HTTP $status"
   elif printf '%s' "$cf_cache" | grep -Eqi '^(HIT|STALE|UPDATING)$'; then
     error="cached copy answered (cf-cache-status: $cf_cache)"

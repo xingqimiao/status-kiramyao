@@ -1,0 +1,28 @@
+-- 0004_add_event_components.sql — which service a manual declaration is about.
+--
+-- The manual-declaration form could say *how bad* and *why*, but not *what*: an operator
+-- filing "服务中断" had no way to name Tracker API, and the banner therefore read as
+-- though the whole estate were down. The probe half of the page has always carried this
+-- dimension (`lib/components.mjs`: six components), so the two halves disagreed about
+-- what an event even is — one was per-service, the other global.
+--
+-- Stored as a comma-separated list of component ids rather than a join table. The set is
+-- six fixed ids that live in `lib/components.mjs`, the value is always read as a whole
+-- (nothing ever queries "events for component X" — the snapshot loads the newest 50 and
+-- filters in JS), and a join table would add a second write per declaration plus a
+-- migration of its own in the Node half. Normalise it if a query on the dimension ever
+-- appears; until then the list is the honest shape.
+--
+-- Nullable, and NOT backfilled. The form predates this column, so a row without it means
+-- "filed before the operator could say", which is different from "affects everything" —
+-- NULL renders as 未指定服务 rather than silently claiming the whole estate. (In
+-- practice the admin has never been used, so this is about not inventing meaning for a
+-- row we did not see.)
+--
+-- Applied once by the runner, which records filenames; unlike 0002/0003 (idempotent
+-- UPDATEs) this is DDL and re-running it by hand aborts with "duplicate column name".
+-- Check before applying manually:
+--
+--   SELECT * FROM pragma_table_info('events') WHERE name = 'component';
+
+ALTER TABLE events ADD COLUMN component TEXT;

@@ -135,7 +135,7 @@ export function createD1Store(db) {
 
     async listEvents(limit = 50) {
       const rows = await all(
-        'SELECT id, severity, reason, started_at, created_at, created_by, resolved_at, resolved_by '
+        'SELECT id, severity, reason, component, started_at, created_at, created_by, resolved_at, resolved_by '
         + 'FROM events ORDER BY created_at DESC, id DESC LIMIT ?',
         limit,
       )
@@ -143,11 +143,11 @@ export function createD1Store(db) {
     },
 
     /** Returns the new row. INSERT ... RETURNING id is one statement, so no last_rowid race. */
-    async createEvent({ severity, reason, startedAt, createdAt, createdBy }) {
+    async createEvent({ severity, reason, component = null, startedAt, createdAt, createdBy }) {
       const row = await one(
-        'INSERT INTO events (severity, reason, started_at, created_at, created_by) '
-        + 'VALUES (?, ?, ?, ?, ?) RETURNING id, severity, reason, started_at, created_at, created_by, resolved_at, resolved_by',
-        severity, reason, startedAt, createdAt, createdBy,
+        'INSERT INTO events (severity, reason, component, started_at, created_at, created_by) '
+        + 'VALUES (?, ?, ?, ?, ?, ?) RETURNING id, severity, reason, component, started_at, created_at, created_by, resolved_at, resolved_by',
+        severity, reason, component, startedAt, createdAt, createdBy,
       )
       return fromEventRow(row)
     },
@@ -160,7 +160,7 @@ export function createD1Store(db) {
     async resolveEvent(id, { resolvedAt, resolvedBy }) {
       const row = await one(
         'UPDATE events SET resolved_at = ?, resolved_by = ? WHERE id = ? AND resolved_at IS NULL '
-        + 'RETURNING id, severity, reason, started_at, created_at, created_by, resolved_at, resolved_by',
+        + 'RETURNING id, severity, reason, component, started_at, created_at, created_by, resolved_at, resolved_by',
         resolvedAt, resolvedBy, id,
       )
       return row ? fromEventRow(row) : null
@@ -182,6 +182,12 @@ function fromEventRow(row) {
     id: row.id,
     severity: row.severity,
     reason: row.reason,
+    /**
+     * Null when the declaration predates the column, [] when the operator chose
+     * nothing. Kept as the raw string here and split at the edge that has the
+     * component register (`lib/components.mjs`), so this module stays a row mapper.
+     */
+    component: row.component ?? null,
     startedAt: row.started_at,
     createdAt: row.created_at,
     createdBy: row.created_by,

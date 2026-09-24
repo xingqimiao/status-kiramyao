@@ -14,7 +14,7 @@ import {
   STATUS_UTC_OFFSET_MS,
 } from '../../lib/aggregate.mjs'
 import { incidentsFromRuns } from '../../lib/incidents.mjs'
-import { COMPONENTS } from '../../lib/components.mjs'
+import { COMPONENTS, parseComponents } from '../../lib/components.mjs'
 import { overlayManual } from './manual.mjs'
 
 export { COMPONENTS }
@@ -224,6 +224,11 @@ export function assembleSnapshot(data, config, { now = Date.now() } = {}) {
           severity: active.severity,
           state: manualState,
           reason: active.reason,
+          /**
+           * Parsed to register order and unknown ids dropped, so the page only ever
+           * sees ids it can label — see `parseComponents`.
+           */
+          components: parseComponents(active.component),
           startedAt: active.startedAt,
           createdBy: active.createdBy,
         }

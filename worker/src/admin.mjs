@@ -13,6 +13,7 @@
  */
 import { verifyAccessJwt } from './access.mjs'
 import { STATUS_UTC_OFFSET_MS } from '../../lib/aggregate.mjs'
+import { COMPONENTS, parseComponents, serializeComponents, componentLabel } from '../../lib/components.mjs'
 import { ADMIN_HEADERS } from './http.mjs'
 
 const SEVERITIES = new Set(['partial', 'full', 'maintenance'])
@@ -68,7 +69,11 @@ export async function handleAdmin(request, env, config, store, { now = Date.now(
       if (reason.length < 1 || reason.length > REASON_MAX) return bad(`reason must be 1..${REASON_MAX} characters`)
       const startedAt = parseStartedAt(form.get('started_at'), now)
       if (startedAt === null) return bad('started_at must be YYYY-MM-DDTHH:MM (GMT+8)')
-      await store.createEvent({ severity, reason, startedAt, createdAt: now, createdBy: verdict.email })
+      // Optional: a declaration may still be estate-wide ("the shared host is down"), and
+      // forcing a tick would make the operator pick something untrue to get past the
+      // form. `getAll` because the control is a multi-select.
+      const component = serializeComponents(form.getAll('component'))
+      await store.createEvent({ severity, reason, component, startedAt, createdAt: now, createdBy: verdict.email })
     } else if (action === 'resolve') {
       const id = Number(form.get('id'))
       if (!Number.isInteger(id) || id <= 0) return bad('a numeric event id is required')
@@ -128,6 +133,7 @@ function renderAdmin(events, verdict, config) {
          </form>`
       : ''
     return `<tr>
+      <td>${servicesCell(e.component)}</td>
       <td>${esc(e.severity)}</td>
       <td class="reason">${esc(e.reason)}</td>
       <td>${esc(statusTime(e.startedAt))} GMT+8</td>
@@ -162,6 +168,17 @@ td.reason { max-width:22rem; word-break:break-word; }
 .dim { color:var(--dim); } .on { color:var(--err); } .off { color:var(--ok); }
 form.inline { display:inline; margin:0; }
 p.note { color:var(--dim); font-size:.8125rem; }
+/* The service multi-select: a checkbox per component, laid out as a list rather than
+   the OS picker. A native multiple <select> needs ctrl-click on desktop and is close to
+   unusable on a phone, and this form is used from both. */
+fieldset { border:1px solid var(--line); border-radius:8px; padding:.6rem .75rem .75rem; margin:0; }
+fieldset legend { padding:0 .35rem; font-size:.8125rem; color:var(--dim); }
+.svc { display:grid; gap:.4rem; }
+.svc label { display:flex; align-items:baseline; gap:.5rem; color:var(--fg); font-size:.875rem; cursor:pointer; }
+.svc input { width:auto; margin:0; padding:0; }
+.svc .hint { color:var(--dim); font-size:.8125rem; }
+.tag { display:inline-block; padding:.05rem .4rem; border:1px solid var(--line); border-radius:6px; margin:0 .25rem .2rem 0; font-size:.75rem; white-space:nowrap; }
+.tag.none { color:var(--dim); border-style:dashed; }
 </style>
 </head>
 <body><main>
@@ -173,6 +190,17 @@ p.note { color:var(--dim); font-size:.8125rem; }
 <h2>发布事件</h2>
 <form class="stack" method="post" action="${esc(action)}">
   <input type="hidden" name="action" value="create">
+  <fieldset>
+    <legend>受影响的服务</legend>
+    <div class="svc">
+      ${COMPONENTS.map((c) => `
+      <label>
+        <input type="checkbox" name="component" value="${esc(c.id)}">
+        <span>${esc(componentLabel(c.id))}</span>
+      </label>`).join('')}
+    </div>
+    <p class="hint">不勾选＝整体性事件（公开页显示「未指定服务」）。</p>
+  </fieldset>
   <label>严重度
     <select name="severity">
       <option value="partial">部分出错（partial）</option>
@@ -196,4 +224,16 @@ ${active.length ? `<table><tbody>${active.map(row).join('')}</tbody></table>` : 
 ${resolved.length ? `<table><tbody>${resolved.map(row).join('')}</tbody></table>` : '<p class="note">没有记录。</p>'}
 </section>
 </main></body></html>`
+}
+
+/**
+ * The services column: one tag per affected component, or a dashed "未指定服务".
+ *
+ * Null (filed before the column existed) and an empty list both render as 未指定 — the
+ * difference is invisible to the reader and neither can be turned into a service name.
+ */
+function servicesCell(raw) {
+  const ids = parseComponents(raw)
+  if (ids.length === 0) return '<span class="tag none">未指定服务</span>'
+  return ids.map((id) => `<span class="tag">${esc(componentLabel(id))}</span>`).join('')
 }

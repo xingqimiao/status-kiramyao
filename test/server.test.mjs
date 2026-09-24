@@ -239,11 +239,19 @@ test('the head carries what a crawler reads, and the old name is gone', async ()
   const html = await res.text()
   // The page is named after what it covers. The product it monitors is named in the
   // row for that product, which is a different thing from the page's own title.
-  assert.match(html, /<title>KiraMyao 服务状态<\/title>/)
+  assert.match(html, /<title>KiraMyao Status · KiraMyao 服务状态<\/title>/)
   assert.match(html, /<meta name="description" content="[^"]+">/)
   assert.match(html, /<link rel="canonical" href="https:\/\/status\.kiramyao\.com\/status\/">/)
-  assert.match(html, /property="og:image" content="https:\/\/status\.kiramyao\.com\/status\/icon-512\.png"/)
-  assert.match(html, /name="twitter:card"/)
+  // The card is the landscape PNG, not the square icon: the declared type and both
+  // dimensions have to describe the bytes actually at that URL or the timeline crops
+  // or letterboxes it.
+  assert.match(html, /property="og:image" content="https:\/\/status\.kiramyao\.com\/status\/og\.png"/)
+  assert.match(html, /property="og:image:type" content="image\/png">/)
+  assert.match(html, /property="og:image:width" content="1200">/)
+  assert.match(html, /property="og:image:height" content="630">/)
+  // A 1200x630 card is only worth declaring as summary_large_image; the old `summary`
+  // would render it as a thumbnail beside the text.
+  assert.match(html, /name="twitter:card" content="summary_large_image">/)
   assert.ok(!html.includes('Kira Tracker'), 'the retired product name appears nowhere')
   assert.ok(html.includes('Kira HRT Tracker'), 'the current name does, as the row label')
   assert.ok(!html.includes('服务状态 · Kira'), "the page title is its own, not the product's")
@@ -253,6 +261,21 @@ test('the head carries what a crawler reads, and the old name is gone', async ()
   // a status page that advertises is a status page nobody trusts.
   assert.ok(!html.includes('KiraEqual 出品'), 'the status page does not sell the product')
   assert.ok(!html.includes('对 AI 助手友好'), 'nor repeats its marketing')
+})
+
+test('the social card is served same-origin at the size the head declares', async () => {
+  const res = await fetch(`${serviceBase}/status/og.png`)
+  assert.equal(res.status, 200)
+  assert.match(res.headers.get('content-type'), /image\/png/)
+  const bytes = new Uint8Array(await res.arrayBuffer())
+  assert.deepEqual([...bytes.slice(0, 4)], [0x89, 0x50, 0x4e, 0x47], 'PNG magic, not an HTML error page')
+  // IHDR width and height are big-endian uint32s at bytes 16 and 20. Asserting them
+  // against the head's own og:image:width/height is the point: the two are written in
+  // different files, and a card regenerated at another size would otherwise ship a
+  // head that lies about it.
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  assert.equal(view.getUint32(16), 1200, 'the card is 1200px wide, as og:image:width says')
+  assert.equal(view.getUint32(20), 630, 'and 630px tall, as og:image:height says')
 })
 
 test('the icon is served same-origin, the only fetch the CSP allows', async () => {

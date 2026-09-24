@@ -3,16 +3,29 @@
  * subset of the D1 prepared-statement API the Worker uses, so the port can be exercised
  * for real without a network or a wrangler install.
  */
-import { readFileSync } from 'node:fs'
+import { readFileSync, readdirSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
-const MIGRATION = readFileSync(resolve(import.meta.dirname, '..', 'migrations', '0001_init.sql'), 'utf8')
+/**
+ * Every migration, in filename order — not just 0001.
+ *
+ * This read `0001_init.sql` alone, which was fine while it was the only file. 0004 adds
+ * a column to `events`, so a database built from 0001 alone is missing it and the store's
+ * INSERT fails with "table events has no column named component" — a failure that looks
+ * like a bug in the code under test rather than in the fixture. Reading the directory
+ * keeps this in step with `wrangler d1 migrations apply` by construction.
+ */
+const MIGRATIONS_DIR = resolve(import.meta.dirname, '..', 'migrations')
+const MIGRATIONS = readdirSync(MIGRATIONS_DIR)
+  .filter((f) => f.endsWith('.sql'))
+  .sort()
+  .map((f) => readFileSync(resolve(MIGRATIONS_DIR, f), 'utf8'))
 
-/** An in-memory database with exactly the D1 migration applied (no WAL, no AUTOINCREMENT). */
+/** An in-memory database with every D1 migration applied (no WAL, no AUTOINCREMENT). */
 export function openMigratedDb() {
   const db = new DatabaseSync(':memory:')
-  db.exec(MIGRATION)
+  for (const sql of MIGRATIONS) db.exec(sql)
   return db
 }
 

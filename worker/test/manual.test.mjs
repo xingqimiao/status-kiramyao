@@ -103,3 +103,84 @@ test('an already-resolved event is not rewritten by a second resolve', async () 
   assert.equal(first.resolvedAt, NOW + MIN)
   assert.equal(second, null, 'the audit trail is not rewritten')
 })
+
+test('a declaration names the services it is about, on the banner and on the row', async () => {
+  const db = openMigratedDb()
+  const seeder = createStore(db)
+  for (let i = 0; i < 3; i++) {
+    seeder.addProbe({ component: 'hrt_api', at: NOW - i * MIN, ok: true, statusCode: 200 })
+    seeder.addProbe({ component: 'hrt_web', at: NOW - i * MIN, ok: true, statusCode: 200 })
+  }
+
+  const store = createD1Store(fakeD1(db))
+  await store.createEvent({
+    severity: 'partial',
+    reason: 'Tracker API 响应变慢',
+    component: 'hrt_api',
+    startedAt: NOW - 10 * MIN,
+    createdAt: NOW - 10 * MIN,
+    createdBy: 'ops@example.com',
+  })
+
+  const snapshot = await buildWorkerSnapshot(store, CONFIG, { now: NOW })
+  assert.deepEqual(snapshot.manual.active.components, ['hrt_api'], 'the id survives the round trip')
+
+  const html = renderPage(snapshot, CONFIG)
+  assert.ok(html.includes('影响范围'), 'the banner states scope')
+  assert.ok(html.includes('Tracker API'), 'and names the service, not just the severity')
+  assert.ok(html.includes('人工宣判中'), 'the affected component row is marked too')
+
+  // The unrelated service must not be marked: a badge on the wrong row is worse than no
+  // badge, because it points the reader at a healthy service during an incident.
+  const markedRows = html.split('<section class="row">').filter((s) => s.includes('人工宣判中'))
+  assert.equal(markedRows.length, 1, 'exactly one row carries the marker')
+  assert.ok(markedRows[0].includes('Tracker API'), 'and it is the declared one')
+})
+
+test('a declaration with no services reads as estate-wide, never as unknown', async () => {
+  const db = openMigratedDb()
+  const seeder = createStore(db)
+  seeder.addProbe({ component: 'hrt_web', at: NOW, ok: true, statusCode: 200 })
+
+  const store = createD1Store(fakeD1(db))
+  await store.createEvent({
+    severity: 'full',
+    reason: '整台宿主机迁移',
+    component: null,
+    startedAt: NOW - 5 * MIN,
+    createdAt: NOW - 5 * MIN,
+    createdBy: 'ops@example.com',
+  })
+
+  const snapshot = await buildWorkerSnapshot(store, CONFIG, { now: NOW })
+  assert.deepEqual(snapshot.manual.active.components, [], 'null normalises to an empty list')
+
+  const html = renderPage(snapshot, CONFIG)
+  assert.ok(html.includes('整体服务'), 'the reader is told the scope is everything')
+  assert.ok(!html.includes('人工宣判中'), 'and no single row is singled out')
+})
+
+test('an id that is no longer in the register is dropped, not printed raw', async () => {
+  const db = openMigratedDb()
+  const seeder = createStore(db)
+  seeder.addProbe({ component: 'hrt_web', at: NOW, ok: true, statusCode: 200 })
+
+  const store = createD1Store(fakeD1(db))
+  // A component that once existed and has since been renamed or removed. Its id must not
+  // reach the page as a label, and it must not inflate the affected-service count.
+  await store.createEvent({
+    severity: 'partial',
+    reason: 'x',
+    component: 'retired_component,hrt_web',
+    startedAt: NOW - 5 * MIN,
+    createdAt: NOW - 5 * MIN,
+    createdBy: 'ops@example.com',
+  })
+
+  const snapshot = await buildWorkerSnapshot(store, CONFIG, { now: NOW })
+  assert.deepEqual(snapshot.manual.active.components, ['hrt_web'], 'the unknown id is dropped')
+
+  const html = renderPage(snapshot, CONFIG)
+  assert.ok(!html.includes('retired_component'), 'the raw id never reaches the page')
+  assert.ok(html.includes('Kira HRT Tracker'), 'the known id still renders')
+})

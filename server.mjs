@@ -42,6 +42,12 @@ let currentSnapshot = buildSnapshot(store, config)
  * on disk and are read once at boot: a request never touches the disk, the same
  * way it never touches the network. Missing files are simply not routed, so a
  * checkout without the assets still boots and renders.
+ *
+ * `og.png` is the social card rather than a favicon, and it is on this list for the
+ * same reason the rest are: the policy allows `img-src 'self'` and nothing else, so
+ * a card served from another host would be a fetch the CSP forbids. It is also the
+ * only one of the five that is not square, so the `Content-Type` stays right while
+ * the declared `og:image:width/height` in `lib/view.mjs` must match it.
  */
 const STATIC_DIR = resolve(import.meta.dirname, 'static')
 const STATIC_FILES = new Map(
@@ -50,6 +56,7 @@ const STATIC_FILES = new Map(
     ['/apple-touch-icon.png', 'apple-touch-icon.png'],
     ['/icon-192.png', 'icon-192.png'],
     ['/icon-512.png', 'icon-512.png'],
+    ['/og.png', 'og.png'],
   ]
     .map(([route, name]) => [route, resolve(STATIC_DIR, name)])
     .filter(([, full]) => existsSync(full))

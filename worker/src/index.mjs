@@ -21,9 +21,14 @@ import {
 
 const DAY_MS = 24 * 60 * 60 * 1000
 
-/** Served by the [assets] binding; listed so a checkout without it still 404s cleanly. */
+/**
+ * Served by the [assets] binding; listed so a checkout without it still 404s cleanly.
+ * `og.png` is the social card, not an icon, but the binding serves it the same way
+ * and it must be listed here or the fall-through handler answers for it.
+ */
 const ICON_PATHS = new Set([
   '/favicon-32.png', '/apple-touch-icon.png', '/icon-192.png', '/icon-512.png',
+  '/og.png',
 ])
 
 export default {

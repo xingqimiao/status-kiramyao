@@ -159,6 +159,13 @@ component, per round:
 `openssl rand -hex 16` mints the nonce; `curl -D` captures the headers and `-w` the status
 and elapsed seconds. Every judgement below is the section 5 order.
 
+**`worker/status-probe.sh` is the file that actually runs; this listing is the contract it
+implements.** The deployed copy also carries the daily boce sample (the CN half of a
+round), which is omitted here for length — see `deploy/BOCE.md`. Edit the script and
+deploy it with `install -m 755 status-probe.sh /usr/local/bin/status-probe.sh`; a change
+made only here never reaches the host, which is why `HTTP 000` survived two fixes to the
+code and two rewrites of the data.
+
 ```bash
 #!/usr/bin/env bash
 set -euo pipefail

@@ -3,6 +3,7 @@
  * on the response, and the nonce echo where the origin can give it.
  */
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 
 import { COMPONENTS } from '../../lib/components.mjs'
@@ -215,5 +216,29 @@ test('a rejected fetch reports the underlying cause, not "fetch failed"', async 
   assert.ok(
     errors.every((e) => /ENOTFOUND|getaddrinfo|name not known|could not be resolved/i.test(e)),
     `the cause should survive: ${JSON.stringify(errors)}`,
+  )
+})
+
+/**
+ * The deployed prober shell script is a third implementation of the same verdict, and it
+ * is the one that actually runs. A shell cannot call `probeFresh`, so its judgement is
+ * hand-written and no test can execute it here -- but the one thing that matters is
+ * checkable statically: curl reports `000` for a request that never reached an origin,
+ * and `000 -lt 200` is true, so a `[ "$status" -lt 200 ]` test with no `000` branch
+ * before it writes `HTTP 000` on every refusal. That is exactly how the string kept
+ * coming back after the Worker probe was fixed. Pin the branch instead.
+ */
+test('the shell prober names status 000 instead of numbering it', () => {
+  const script = readFileSync(new URL('../status-probe.sh', import.meta.url), 'utf8')
+  assert.match(script, /\[ "\$status" = "000" \]/, 'the 000 branch must exist')
+  // Order matters: the 000 test has to come before the numeric range test, or the range
+  // test swallows it.
+  const zero = script.indexOf('[ "$status" = "000" ]')
+  const range = script.indexOf('[ "$status" -lt 200 ]')
+  assert.ok(zero !== -1 && range !== -1 && zero < range, 'the 000 branch must come first')
+  // And the range branch must not be reachable for 000, i.e. the error string is a name.
+  assert.ok(
+    !/error="HTTP \$status"\n\s*fi\n\s*ok=true/.test(script),
+    'the bare HTTP $status assignment must not be the only verdict',
   )
 })

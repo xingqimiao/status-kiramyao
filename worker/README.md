@@ -98,10 +98,73 @@ actually hits are the Free plan's **5 triggers per account** and **10 ms CPU** p
 invocation (paid 30 s); the design stays inside them by grouping days in SQL rather than
 reading every row. Cron executes in UTC; the page still cuts days at GMT+8.
 
+## Row reads are the budget: the snapshot cache and the derived state
+
+D1's free tier allows **5,000,000 rows read per day**, and on 2026-09-30 this Worker hit it
+and began answering 500 (reads are refused until midnight UTC). The cause was read
+amplification, not traffic: the page rebuilt its whole snapshot on every cache miss, and that
+build ran six aggregate queries whose combined cost was ~157,000 rows — `runs()` alone
+re-read the probe table eight times for its window function. Multiplied by the cron (which
+also rebuilt the snapshot every ten minutes) the account went over with no unusual load.
+
+The changes that keep it inside the budget, each one load-bearing:
+
+* **The snapshot is built once and stored** (`snapshot` table, migration `0006`), then read
+  as one row per view. Manual declarations are deliberately excluded from the cache and
+  overlaid fresh on every request, so `/admin` still appears instantly.
+* **The runs and the newest round are derived state, maintained from the tail**
+  (`probe_runs` / `latest_round`, migration `0009`). A closed run can never change — new
+  probes only extend or close a component's last run — so the cron folds each tick's new
+  probes into the tables and the build reads them instead of re-deriving 30 days of
+  history. This removed the three most expensive queries from the build: `runs()` (75,886
+  rows), `newestRounds` (19,044) and the per-failure `failedProbes` scan (9,484) became a
+  handful of rows. `last_error` on a run carries the one error `incidentsFromRuns` reads,
+  which is what let the failure scan be deleted outright.
+* **The nightly raw rebuild is the drift net.** The incremental fold trusts its
+  bookkeeping, so once a day (`raw_built_at` in the snapshot row gates it) the cron
+  re-derives the whole derived state from the raw probes — the one expensive query left,
+  ~75k rows, ~1.5% of the budget — plus the age-based housekeeping (prune, metrics
+  collapse, day backfill). A replaced round, a restored database or an import is corrected
+  within a day.
+* **The incident queries look back 30 days**, not the full 90-day display window
+  (`INCIDENT_LOOKBACK_DAYS`), because the incident list only renders its newest ten.
+
+With one build down to a few hundred rows, the snapshot rebuild runs on **every cron tick**
+(`SNAPSHOT_REBUILD_MINUTES`, 5 — it must sit strictly *below* the 10-minute cadence, or a
+tick landing marginally early skips its rebuild), so the page tracks the probes instead of
+lagging an hour behind them. Total reads land around ~160k/day: ~50k for the 144 tick
+builds and folds, ~105k for the nightly.
+
+Two more took rows out at the source: `metrics` is a gauge table now (`addMetric` replaces
+each key's row rather than appending a log — 40,467 rows became 13), and `newestRounds()`
+seeks by index instead of a `ROW_NUMBER()` window.
+
+**The day strip is a pre-aggregate, not a scan** (`daily_stats`, migration `0008`). The strip
+and the availability figure are one number per component per day, but they were re-derived
+from every probe in the window on every build — 18,978 rows read on 2026-10-02, heading for
+~78,000 as the 90-day window fills. `daily_stats` holds one row per component per GMT+8 day;
+the cron refreshes only *today's* row and never rewrites a completed day, so the strip reads
+**88 rows** and stops growing with the probe table. `dayCountsFromStats` is self-healing: if a
+day has probes but no stats row (a fresh import, a restore predating the migration, a test
+seeding `probes` directly) it derives that day from the raw rows, so history can never render
+grey for want of a cron run.
+
+**When D1 is unreadable anyway** — the limit, an outage — the page serves the last snapshot
+kept in the Cloudflare edge cache and marks the age, or a grey 「数据暂不可用」 page. It never
+answers 500: a status page is read precisely when something is wrong, so its own storage
+failing must not read as "nothing to see".
+
+**Measuring this table is not free.** `wrangler d1 execute` bills the rows it reads, and the
+diagnostics that produced the numbers above were themselves millions of rows. Prefer
+`wrangler d1 info` (usage totals, no row cost) or the account's GraphQL
+`d1AnalyticsAdaptiveGroups` (hourly breakdown) before running ad-hoc queries — and pass any
+non-trivial SQL with `--file=`, because a long `--command` string is mangled by the shell.
+
 ## Layout
 
 ```
 worker/migrations/0001_init.sql   the D1 schema (probes, metrics, events) -- canonical
+worker/migrations/0006_*.sql      the one-row snapshot cache
 worker/wrangler.toml              bindings, */10 cron, custom domain, vars
 worker/src/config.mjs             env -> the shape lib/ expects (no node:fs)
 worker/src/db.mjs                 the D1 store: aggregate reads + event CRUD

@@ -31,11 +31,36 @@ export function openMigratedDb() {
 
 const result = (results) => ({ results, success: true, meta: {} })
 
-function bound(stmt, args) {
-  return {
+/**
+ * Real D1 rejects a statement whose parameter bindings do not match its placeholder
+ * count ("Wrong number of parameter bindings"). node:sqlite does not — it fills the
+ * rest with NULL — which is exactly how a `db.prepare(sql, args)` call that should have
+ * been `db.prepare(sql).bind(args)` passed every test here and then failed on production
+ * for four days (the snapshot row sat frozen at 2026-10-02 while the cron logged errors
+ * nobody read). This wrapper reproduces D1's strictness so that failure mode is a red
+ * test, not a silent production freeze.
+ */
+function strictStatement(db, sql) {
+  const wanted = (sql.match(/\?/g) ?? []).length
+  const stmt = db.prepare(sql)
+  const check = (args) => {
+    if (args.length !== wanted) {
+      throw new Error(
+        `D1 would reject: ${args.length} bindings for ${wanted} placeholders — did you mean .bind()? — ${sql}`,
+      )
+    }
+  }
+  const bound = (args) => ({
     all: async () => result(stmt.all(...args)),
     first: async () => stmt.all(...args)[0] ?? null,
     run: async () => { stmt.run(...args); return result([]) },
+  })
+  return {
+    // D1's prepare() takes the query and nothing else; bindings go through .bind().
+    bind: (...args) => { check(args); return bound(args) },
+    all: async () => { check([]); return result(stmt.all()) },
+    first: async () => { check([]); return stmt.all()[0] ?? null },
+    run: async () => { check([]); stmt.run(); return result([]) },
   }
 }
 
@@ -43,13 +68,7 @@ function bound(stmt, args) {
 export function fakeD1(db) {
   return {
     prepare(sql) {
-      const stmt = db.prepare(sql)
-      return {
-        bind: (...args) => bound(stmt, args),
-        all: async () => result(stmt.all()),
-        first: async () => stmt.all()[0] ?? null,
-        run: async () => { stmt.run(); return result([]) },
-      }
+      return strictStatement(db, sql)
     },
     async batch(stmts) {
       return Promise.all(stmts.map((s) => s.run()))

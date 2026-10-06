@@ -81,9 +81,7 @@ Three things that the docs do not say, and that a from-the-docs adapter gets wro
 
    **Correction, 2026-09-18 — `error_code` alone is not enough.** The first
    production run showed that a node which cannot reach the site reports
-   `http_code: 0` while still leaving `error_code: 0` **and** `error: ""`; the real
-   reason (`curl: (7) ... connection reset by peer`, `curl: (28) operation timed
-   out`, `Recv failure: Connection`) appears only inside `report_source`. Three of
+   `http_code: 0` while still leaving `error_code: 0` **and** `error: ""`. Three of
    the first fourteen nodes did exactly this, and judging on `error_code` alone
    recorded all three as **green** — a fabricated all-clear on the one row whose
    entire purpose is "can mainland China reach us". The verdict is:
@@ -92,9 +90,16 @@ Three things that the docs do not say, and that a from-the-docs adapter gets wro
    reached = (error_code === 0) && (http_code > 0)
    ```
 
-   `report_source` still decides nothing: it is read only to fill in the `error`
-   text of a row already judged failed, which is why the CA-bundle noise above stays
-   harmless. Both halves are pinned in `test/unit.test.mjs`.
+   **Correction, 2026-10-06 — `report_source` is no longer read at all.** It used to
+   fill in the failed row's `error` with the node's own reason (`curl: (7) ...
+   connection reset by peer`, `curl: (28) operation timed out`). That reason is the
+   mainland network's ordinary behaviour toward a Cloudflare edge — the same reset
+   this site gets from behind every colo — and printed beside a real count on the
+   incidents list it read as a fault of ours. The stored `error` is now the round
+   summary alone (`该轮 28 个节点中 8 个无法连接（…）`); the raw lines stay in
+   `report_source` for per-row forensics but are never surfaced. `migrations/0011`
+   trims the reason from rows already stored. Both halves are pinned in
+   `test/unit.test.mjs`.
 
 2. **A mainland node can resolve to a non-China IP.** Node 6 is 河北电信 (Hebei
    Telecom) but reported `remote_ip: 104.21.79.161` with `ip_region: 美国` and

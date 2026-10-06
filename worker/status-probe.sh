@@ -102,6 +102,12 @@ done
 # The verdict is the one pinned in lib/probe.mjs (recordBoceRows) and deploy/BOCE.md:
 # a node reached the site only when error_code == 0 AND http_code > 0, and a node that
 # only says "not found node" is skipped rather than billed as a failure.
+#
+# A failed node's `error` is the ROUND SUMMARY alone -- "该轮 N 个节点中 M 个无法连接
+# （…）" -- and never the node's raw `curl: (7) …` line. The raw line was noise on the
+# incidents list: every node behind a Cloudflare edge is reset or timed out for reasons
+# that are the mainland network's, not the site's, and printing one carrier's curl exit
+# code beside the summary told a reader nothing the summary did not already say.
 BOCE_KEY_FILE=/etc/boce.key
 BOCE_STATE_DIR=/var/lib/status-probe
 BOCE_STATE_FILE=/var/lib/status-probe/last-boce-day
@@ -150,16 +156,6 @@ boce_round() {
 
   local arr
   arr="$(printf '%s' "$resp" | jq -c '
-    def curl_reason:
-      [ (.report_source // "") | scan("curl: \\([0-9]+\\)[^\\n]*")
-        | select(test("Error reading ca cert file|mbedTLS"; "i") | not) ] as $lines
-      | if ($lines | length) > 0 then ($lines[0] | gsub("\\s+"; " ") | .[0:160])
-        elif ((.report_source // "") | test("curl: \\([0-9]+\\)")) then "该节点无法读取自身的 CA 证书集，未能完成连接检查"
-        else null end;
-    def row_error:
-      if ((.error // "") | length) > 0 then .error
-      else ((curl_reason) // ("node error " + ((.error_code // 1) | tostring)))
-      end;
     [ (.list // [])[] | select(((.error // "") | contains("not found node")) | not) ]
     | map(. + {node_ok: (((.error_code // 1) == 0) and ((.http_code // 0) > 0))}) as $b
     | ($b | length) as $total
@@ -173,8 +169,7 @@ boce_round() {
             ok: $row.node_ok,
             status_code: (if (($row.http_code // 0) > 0) then $row.http_code else null end),
             latency_ms: (try ($row.time_total | tonumber * 1000) catch null),
-            error: (if $row.node_ok then null
-                    else (($head + "：" + ($row | row_error)) | .[0:200]) end)
+            error: (if $row.node_ok then null else $head end)
           } ]
   ' 2>/dev/null || true)"
   arr="$(printf '%s' "$arr" | sed 's/^\[//; s/\]$//')"

@@ -242,3 +242,21 @@ test('the shell prober names status 000 instead of numbering it', () => {
     'the bare HTTP $status assignment must not be the only verdict',
   )
 })
+
+/**
+ * A CN round's failed-node `error` is the round summary, not the node's raw curl line.
+ *
+ * The incidents list showed `该轮 28 个节点中 8 个无法连接（福建移动…等）：curl: (7)
+ * read tcp …: connection reset by peer`. The head is the fact; the trailing curl exit
+ * code is the mainland network's ordinary behaviour toward a Cloudflare edge (the same
+ * reset this site sees from every colo), and it read as a fault in our own service.
+ * Pinned statically because the shell cannot be executed here (same reason as above).
+ */
+test('the shell prober states the CN round summary, never the raw curl text', () => {
+  const script = readFileSync(new URL('../status-probe.sh', import.meta.url), 'utf8')
+  assert.ok(!/curl_reason/.test(script), 'the curl reason builder is gone')
+  assert.ok(!/报告来源|\$head \+ "："/.test(script), 'no reason is appended to the head')
+  // The failed row's error is exactly the head.
+  assert.match(script, /error: \(if \$row\.node_ok then null else \$head end\)/,
+    'a failed row carries the round summary as its whole error')
+})

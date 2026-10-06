@@ -250,14 +250,13 @@ test('a CN outage is measured in days, not in 30-minute rounds', () => {
   )
 })
 
-test('a node that cannot read its own CA bundle is not reported as our cert problem', () => {
-  // mbedTLS failing to read /etc/ssl/certs on the probe node says nothing about our
-  // site, and it fires intermittently on nodes that answer 200 seconds later. Surfacing
-  // it as the outage reason sends a reader hunting for a certificate fault we do not
-  // have. A genuine reason in the same report must still win.
-  // Both forms below are verbatim from live probe reports. Note they differ: curl
-  // prefixes `curl: (28)` when the attempt failed, and leaves a bare `* ` verbose line
-  // when it succeeded anyway. The failing form is the one that reaches `curlReason`.
+test('a failing CN node reports the round summary, never the node\'s own curl text', () => {
+  // The incidents list used to end every CN failure with the node's raw reason —
+  // `curl: (7) read tcp …: connection reset by peer`, or `curl: (28) operation timed
+  // out`. Neither is a fact about our site: a reset or a timeout toward a Cloudflare
+  // edge is the mainland network's ordinary behaviour (the same reset this site gets
+  // from behind every colo). The round summary stands alone. Both report forms below
+  // are verbatim from live probe reports.
   const store = freshStore()
   const noisy = {
     node_id: 12, node_name: '陕西电信', error_code: 0, error: '', http_code: 0,
@@ -271,14 +270,12 @@ test('a node that cannot read its own CA bundle is not reported as our cert prob
   }
   recordBoceRows(store, [noisy, withReason], NOW)
   const probes = store.probesFrom('boce', NOW - 1000)
-  const noisyProbe = probes.find((p) => p.statusCode === null && /CA 证书/.test(p.error ?? ''))
-  assert.ok(noisyProbe, 'the CA-bundle failure is summarised as the node failing its own check')
-  assert.ok(
-    !/ca cert file/i.test(noisyProbe.error),
-    'and does not repeat the node-local mbedTLS text as if it were the cause',
-  )
-  const realProbe = probes.find((p) => /timed out/.test(p.error ?? ''))
-  assert.ok(realProbe, 'a real connect failure is still reported verbatim')
+  for (const p of probes) {
+    assert.equal(p.ok, false, 'both nodes failed')
+    assert.match(p.error, /该轮 2 个节点中 2 个无法连接/, 'the error is the round summary')
+    assert.ok(!/curl:|mbedTLS|ca cert file/i.test(p.error ?? ''),
+      'and carries none of the node-local report text')
+  }
 })
 
 test('a missing metric is null in the snapshot, not zero', () => {
@@ -454,11 +451,12 @@ test('a boce node that could not connect is a failure even though error_code is 
   const probes = store.probesFrom('boce', NOW - 1000)
   const dead = probes.find((p) => p.statusCode === null)
   assert.equal(dead.ok, false, 'a node with no HTTP response is never green')
-  assert.match(dead.error, /connection reset/, 'the stored error names the real reason')
-  // And the round context leads, because that is the question the row answers. A bare
-  // "operation timed out" reads as our site failing; "2 of 28 nodes" reads correctly.
+  // The round summary is the whole error. The node's raw curl line (which the report
+  // carries) is deliberately not appended: "connection reset"/"timed out" toward a
+  // Cloudflare edge is the mainland network's ordinary state, not a fault of ours.
   assert.match(dead.error, /该轮 3 个节点中 2 个无法连接/, 'the stored error says how many of how many')
   assert.match(dead.error, /福建联通|河北移动/, 'and names the nodes that could not connect')
+  assert.ok(!/curl:|connection reset|timed out/i.test(dead.error), 'and appends no raw curl text')
 })
 
 test('an unresolved incident on a daily row does not claim to be live', () => {

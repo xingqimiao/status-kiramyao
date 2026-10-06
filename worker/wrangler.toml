@@ -73,6 +73,14 @@ STORIES_CATALOG_URL = "https://kiramyao.com/.well-known/api-catalog.json"
 # cadence instead of the ten-minute one.
 BOCE_ENABLED = "true"
 BOCE_INTERVAL_HOURS = "24"
+# The CN failure rate that counts as an ordinary day rather than an outage. Raised from the
+# 0.20 built-in default on 2026-09-30: the mainland sample has been landing 6 of 28 nodes
+# unreachable (21.4%, mostly 福建联通/福建电信/上海移动/广东移动 timing out) for days on end,
+# which is the network's ordinary state, not a fault in the site -- and at 0.20 it sat just
+# over the line and painted the CN row amber every single day. See the note on
+# DEFAULT_TOLERATED_FAILURE_RATIO in lib/aggregate.mjs for why a per-component tolerance
+# exists at all (the crying-wolf failure).
+CN_TOLERATED_FAILURE_RATIO = "0.25"
 
 # Cloudflare Access application protecting status.kiramyao.com/admin. The AUD tag is
 # in the Access app's settings; it is a secret so it is set with 'wrangler secret put'.

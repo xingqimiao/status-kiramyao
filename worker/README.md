@@ -144,10 +144,19 @@ and the availability figure are one number per component per day, but they were 
 from every probe in the window on every build — 18,978 rows read on 2026-10-02, heading for
 ~78,000 as the 90-day window fills. `daily_stats` holds one row per component per GMT+8 day;
 the cron refreshes only *today's* row and never rewrites a completed day, so the strip reads
-**88 rows** and stops growing with the probe table. `dayCountsFromStats` is self-healing: if a
-day has probes but no stats row (a fresh import, a restore predating the migration, a test
-seeding `probes` directly) it derives that day from the raw rows, so history can never render
-grey for want of a cron run.
+**88 rows** and stops growing with the probe table.
+
+`dayCountsFromStats` verifies that coverage before trusting it, and it must do so cheaply: the
+obvious `SELECT component, MIN(at), MAX(at) … GROUP BY component` cannot use the `(component,
+at)` index, so SQLite scans every window row (13,358 measured on 2026-10-08 — half the day's
+read bill on its own). Two correlated-subquery seeks per component read **2 rows each, 12 for
+the whole register** (real D1, same day): `snapshot.mjs` passes the `COMPONENT_IDS` register in.
+A day with probes but no stats row — a fresh import, a restore predating the migration, a test
+seeding `probes` directly — used to fall back to a full raw re-derivation *in memory and
+unstored*, so a single missing day cost that scan on every ten-minute build for as long as the
+hole survived (134 builds × 26,793 rows on 2026-10-08). It now **persists** the missing days
+with the nightly's own backfill and only then falls back, so the fast path resumes on the next
+build and a hole can never tax a whole day again.
 
 **When D1 is unreadable anyway** — the limit, an outage — the page serves the last snapshot
 kept in the Cloudflare edge cache and marks the age, or a grey 「数据暂不可用」 page. It never

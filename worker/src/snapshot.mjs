@@ -103,7 +103,7 @@ export async function loadSnapshotData(store, config, { now = Date.now() } = {})
 
   const sinceIndex = statusDayIndex(since)
   const [dayCounts, rounds, runs, metrics, events] = await Promise.all([
-    store.dayCountsFromStats(sinceIndex, since, STATUS_UTC_OFFSET_MS),
+    store.dayCountsFromStats(sinceIndex, since, STATUS_UTC_OFFSET_MS, COMPONENT_IDS),
     store.latestRounds(since),
     store.runSegments(),
     store.latestMetrics(),

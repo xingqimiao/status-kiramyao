@@ -101,53 +101,78 @@ export function createD1Store(db) {
      * `sinceDayIndex` is a GMT+8 day index, which is why the caller passes `dayIndexOf(since)`
      * rather than a millisecond timestamp: the table is keyed by day, not by instant.
      */
-    async dayCountsFromStats(sinceDayIndex, sinceMs, offsetMs) {
-      const stats = await all(
+    async dayCountsFromStats(sinceDayIndex, sinceMs, offsetMs, componentIds = []) {
+      const readStats = () => all(
         'SELECT component, day_index, total, ok FROM daily_stats WHERE day_index >= ?',
         sinceDayIndex,
       )
 
       /**
-       * Is the pre-aggregate complete for what the raw window spans? Per component, the
-       * stats rows must cover exactly [first probe day .. newest probe day] — a missing
-       * row anywhere in that span means the strip would render a day grey that has
-       * probes. `refreshDailyStats` keeps each component's newest day current and the
-       * nightly backfill fills past days, so the steady state is complete; the holes this
-       * catches come from a fresh import or a restore, and they fall back to the raw
-       * aggregate below instead of rendering grey with no error. Two indexed reads.
+       * The window each component actually spans, as two indexed seeks per component.
+       *
+       * `SELECT component, MIN(at), MAX(at) ... GROUP BY component` cannot use the
+       * (component, at) index — SQLite scans every window row (measured 13,358 on
+       * 2026-10-08) — and on this page's ten-minute cadence that scan alone was half the
+       * day's 5.2M-row read bill. The two-subquery form seeks the index instead: 2 rows
+       * per component, 12 for the whole register, measured the same day. `componentIds`
+       * is the register (snapshot.mjs passes COMPONENT_IDS); omitting it falls back to
+       * the grouped scan, which is fine for a test's handful of rows but must never run
+       * in production.
        */
-      const spans = await all(
-        'SELECT component, MIN(at) AS minAt, MAX(at) AS maxAt FROM probes WHERE at >= ? GROUP BY component',
-        sinceMs,
-      )
-      const dayOf = (at) => Math.floor((Number(at) + offsetMs) / 86400000)
-      const byComponent = new Map()
-      for (const row of stats) {
-        const entry = byComponent.get(row.component) ?? { count: 0, min: null, max: null }
-        entry.count += 1
-        const idx = Number(row.day_index)
-        entry.min = entry.min === null ? idx : Math.min(entry.min, idx)
-        entry.max = entry.max === null ? idx : Math.max(entry.max, idx)
-        byComponent.set(row.component, entry)
-      }
-      const complete = spans.length > 0 && spans.every((span) => {
-        const have = byComponent.get(span.component)
-        if (!have) return false
-        const first = dayOf(span.minAt)
-        const last = dayOf(span.maxAt)
-        return have.min === first && have.max === last && have.count === last - first + 1
-      })
-      if (complete) return stats
+      const spans = componentIds.length > 0
+        ? (await Promise.all(componentIds.map((id) => one(SPAN_SQL, id, sinceMs, id))))
+          .map((row, i) => (row && row.minAt != null
+            ? { component: componentIds[i], minAt: row.minAt, maxAt: row.maxAt }
+            : null))
+          .filter(Boolean)
+        : await all(
+          'SELECT component, MIN(at) AS minAt, MAX(at) AS maxAt FROM probes WHERE at >= ? GROUP BY component',
+          sinceMs,
+        )
 
-      // Incomplete: merge the raw per-day counts in, letting the pre-aggregate win only where
-      // it already has a row (a completed day it froze should not be re-derived).
+      const dayOf = (at) => Math.floor((Number(at) + offsetMs) / 86400000)
+      /** True when `rows` covers exactly [first probe day .. newest probe day] per component. */
+      const covers = (rows) => {
+        const byComponent = new Map()
+        for (const row of rows) {
+          const entry = byComponent.get(row.component) ?? { count: 0, min: null, max: null }
+          entry.count += 1
+          const idx = Number(row.day_index)
+          entry.min = entry.min === null ? idx : Math.min(entry.min, idx)
+          entry.max = entry.max === null ? idx : Math.max(entry.max, idx)
+          byComponent.set(row.component, entry)
+        }
+        return spans.length > 0 && spans.every((span) => {
+          const have = byComponent.get(span.component)
+          if (!have) return false
+          const first = dayOf(span.minAt)
+          const last = dayOf(span.maxAt)
+          return have.min === first && have.max === last && have.count === last - first + 1
+        })
+      }
+
+      const stats = await readStats()
+      if (covers(stats)) return stats
+
+      // Incomplete. Persist the missing days with the nightly's own backfill rather than
+      // only merging them in memory: the previous fallback recomputed the whole window and
+      // stored nothing, so one missing day cost the raw scan on every ten-minute build
+      // (134 builds x 26,793 rows on 2026-10-08) until the nightly happened to catch up.
+      // Healing here means the fast path resumes on the very next build, whatever the
+      // nightly does — and it is why a hole can no longer tax the whole day's budget.
+      await backfill(db, sinceDayIndex, offsetMs)
+      const healed = await readStats()
+      if (covers(healed)) return healed
+
+      // Still short — the probes for a missing day are gone (pruned), so nothing can fill
+      // it. Merge the raw per-day counts, letting the pre-aggregate win where it has a row.
       const raw = await all(
         'SELECT component, CAST((at + ?) / 86400000 AS INTEGER) AS day_index, COUNT(*) AS total, SUM(ok) AS ok '
         + 'FROM probes WHERE at >= ? GROUP BY component, day_index',
         offsetMs, sinceMs,
       )
-      const have = new Set(stats.map((r) => `${r.day_index}:${r.component}`))
-      return [...stats, ...raw.filter((r) => !have.has(`${r.day_index}:${r.component}`))]
+      const have = new Set(healed.map((r) => `${r.day_index}:${r.component}`))
+      return [...healed, ...raw.filter((r) => !have.has(`${r.day_index}:${r.component}`))]
     },
 
     /**
@@ -189,15 +214,7 @@ export function createD1Store(db) {
      * Bounded to `sinceDayIndex` so a 90-day window is not limited by a stale earlier import.
      */
     async backfillDailyStats(sinceDayIndex, offsetMs) {
-      await db.prepare(
-        'INSERT OR IGNORE INTO daily_stats (day_index, component, total, ok) '
-        + 'SELECT CAST((p.at + ?) / 86400000 AS INTEGER) AS day_index, p.component, COUNT(*) AS total, SUM(p.ok) AS ok '
-        + 'FROM probes p '
-        + 'LEFT JOIN daily_stats d '
-        + '  ON d.day_index = CAST((p.at + ?) / 86400000 AS INTEGER) AND d.component = p.component '
-        + 'WHERE p.at >= ? AND d.day_index IS NULL '
-        + 'GROUP BY day_index, p.component',
-      ).bind(offsetMs, offsetMs, sinceDayIndex).run()
+      await backfill(db, sinceDayIndex, offsetMs)
     },
 
     /**
@@ -547,6 +564,42 @@ export function createD1Store(db) {
       ).run()
     },
   }
+}
+
+/**
+ * The two indexed seeks that describe one component's probe window.
+ *
+ * `MAX(at)`/`MIN(at)` inside a correlated subquery let SQLite walk the `(component, at)`
+ * index to the first/last entry instead of scanning the component's rows; `GROUP BY
+ * component` around the same aggregates does not, and reads every window row. This is the
+ * whole reason the completeness check is affordable.
+ */
+const SPAN_SQL = 'SELECT (SELECT MIN(at) FROM probes WHERE component = ? AND at >= ?) AS minAt, '
+  + '(SELECT MAX(at) FROM probes WHERE component = ?) AS maxAt'
+
+/**
+ * Fill `daily_stats` for every completed day that is missing from it (migration 0008).
+ *
+ * Shared by the nightly `backfillDailyStats` method and the self-heal inside
+ * `dayCountsFromStats`, so the two cannot drift. One full-window aggregate, but only for
+ * days not already present (`LEFT JOIN ... IS NULL`), so a re-run writes nothing.
+ *
+ * The GROUP BY repeats the day expression instead of naming the `day_index` alias: with
+ * `daily_stats d` in scope, a bare `day_index` resolves to `d.day_index` — NULL for every
+ * unmatched row — so every missing day collapsed into one NULL bucket. That was invisible
+ * while only one day was ever missing (the nightly caught up a single hole), but it would
+ * mis-count the moment two were, which is exactly what the in-build heal must handle.
+ */
+async function backfill(db, sinceDayIndex, offsetMs) {
+  await db.prepare(
+    'INSERT OR IGNORE INTO daily_stats (day_index, component, total, ok) '
+    + 'SELECT CAST((p.at + ?) / 86400000 AS INTEGER) AS day_index, p.component, COUNT(*) AS total, SUM(p.ok) AS ok '
+    + 'FROM probes p '
+    + 'LEFT JOIN daily_stats d '
+    + '  ON d.day_index = CAST((p.at + ?) / 86400000 AS INTEGER) AND d.component = p.component '
+    + 'WHERE p.at >= ? AND d.day_index IS NULL '
+    + 'GROUP BY CAST((p.at + ?) / 86400000 AS INTEGER), p.component',
+  ).bind(offsetMs, offsetMs, sinceDayIndex, offsetMs).run()
 }
 
 /**

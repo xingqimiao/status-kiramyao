@@ -188,37 +188,90 @@ test('an unreadable D1 degrades the page to grey, not a 500', async () => {
 })
 
 
-test('the day strip reads the pre-aggregate, and derives from raw only when it must', async () => {
-  // The point of `daily_stats` is that the strip stops scanning the probe table, so the test
-  // has to prove the fast path is taken when the table is populated -- and that the slow path
-  // still produces the same numbers when it is not (a fresh import, or this seeding).
+test('the day strip reads the pre-aggregate, and heals a missing day in place', async () => {
+  // The strip must not scan the probe table: it reads `daily_stats`, and touches raw rows
+  // only when a day is missing -- and then it *persists* what it derives, so the raw scan
+  // is paid once per hole, not on every ten-minute build. That distinction is the whole of
+  // the 2026-10-08 blowup: the old fallback re-derived the window in memory and stored
+  // nothing, so one missing day (2026-10-05) cost 26,793 rows on all 134 builds of a day.
   const db = openMigratedDb()
   const store = createD1Store(fakeD1(db))
+  const ids = ['site_overseas', 'hrt_api']
   const DAY = 24 * 60 * 60 * 1000
   const offset = 8 * 60 * 60 * 1000
 
-  // Two components over two GMT+8 days, seeded as raw probes only.
+  // Two components over three GMT+8 days, seeded as raw probes only.
   for (const [component, ok] of [['site_overseas', true], ['hrt_api', false]]) {
-    for (let d = 0; d < 2; d++) {
-      for (let i = 0; i < 4; i++) {
-        await store.addProbe({ component, at: NOW - d * DAY - i * MIN, ok })
-      }
+    for (let d = 0; d < 3; d++) {
+      for (let i = 0; i < 4; i++) await store.addProbe({ component, at: NOW - d * DAY - i * MIN, ok })
     }
   }
-
   const sinceMs = NOW - 90 * DAY
   const sinceIndex = Math.floor((sinceMs + offset) / DAY)
 
-  // With no stats rows this must fall back to the raw aggregate and still be complete.
-  const derived = await store.dayCountsFromStats(sinceIndex, sinceMs, offset)
-  const totalFromDerived = derived.reduce((n, r) => n + Number(r.total), 0)
-  assert.equal(totalFromDerived, 16, 'the fallback derived every seeded probe (2 components x 2 days x 4)')
-
-  // Now populate the pre-aggregate the way the cron does, and confirm the same answer.
-  const todayIndex = Math.floor((NOW + offset) / DAY)
-  await store.refreshDailyStats(todayIndex, todayIndex * DAY - offset, (todayIndex + 1) * DAY - offset)
+  // Populate the pre-aggregate fully, then punch a hole in the middle day -- exactly the
+  // 2026-10-05 shape: the day has probes, `daily_stats` has no row for it.
   await store.backfillDailyStats(sinceIndex, offset)
-  const fromStats = await store.dayCountsFromStats(sinceIndex, sinceMs, offset)
-  const totalFromStats = fromStats.reduce((n, r) => n + Number(r.total), 0)
-  assert.equal(totalFromStats, totalFromDerived, 'the pre-aggregate agrees with the raw derivation')
+  const middle = Math.floor((NOW - DAY + offset) / DAY)
+  db.prepare('DELETE FROM daily_stats WHERE day_index = ?').run(middle)
+  assert.equal(
+    Number(db.prepare('SELECT COUNT(*) AS n FROM daily_stats WHERE day_index = ?').all(middle)[0].n), 0,
+    'the middle day is a hole before the read',
+  )
+
+  // The read sees the hole, heals it, and returns every seeded probe (2 comps x 3 days x 4).
+  const rows = await store.dayCountsFromStats(sinceIndex, sinceMs, offset, ids)
+  assert.equal(rows.reduce((n, r) => n + Number(r.total), 0), 24, 'the healed strip covers all three days')
+
+  const stored = Number(db.prepare('SELECT COUNT(*) AS n FROM daily_stats WHERE day_index = ?').all(middle)[0].n)
+  assert.equal(stored, 2, 'the heal persisted the middle day for both components, so the next build is cheap')
+})
+
+/**
+ * A D1 that records the SQL it is asked to prepare, so a test can assert on the *shape* of a
+ * query path.
+ *
+ * Row counts cannot express this guard: SQLite reports rows returned, not rows scanned, so a
+ * `GROUP BY` that scans 2,700 rows and returns 3 looks identical to a seek that returns 3.
+ * The cost that blew the budget on 2026-10-08 was in the *scan*, so the guard has to be on
+ * the statement.
+ */
+function recordingD1(db) {
+  const raw = fakeD1(db)
+  const sqls = []
+  return {
+    sqls,
+    prepare(sql) { sqls.push(sql); return raw.prepare(sql) },
+    batch: (s) => raw.batch(s),
+    exec: (s) => raw.exec(s),
+  }
+}
+
+test('the completeness check seeks the index instead of scanning probes', async () => {
+  // The regression this guards: `SELECT component, MIN(at), MAX(at) ... GROUP BY component`
+  // cannot use the (component, at) index and reads every window row — 13,358 measured on
+  // real D1, 2026-10-08, roughly half the day's read bill. The fix seeks the index with two
+  // correlated subqueries per component. This asserts the seek is used and the scan is not,
+  // which returned-row counts cannot see (both return one row per component).
+  const rec = recordingD1(openMigratedDb())
+  const store = createD1Store(rec)
+  const ids = ['site_overseas', 'hrt_api', 'hrt_web']
+  const DAY = 24 * 60 * 60 * 1000
+  const offset = 8 * 60 * 60 * 1000
+  for (const component of ids) await store.addProbe({ component, at: NOW - MIN, ok: true })
+
+  const sinceMs = NOW - 90 * DAY
+  const sinceIndex = Math.floor((sinceMs + offset) / DAY)
+  rec.sqls.length = 0
+  await store.dayCountsFromStats(sinceIndex, sinceMs, offset, ids)
+
+  const joined = rec.sqls.join('\n')
+  assert.ok(
+    joined.includes('(SELECT MIN(at) FROM probes WHERE component = ? AND at >= ?)'),
+    'the span check seeks the (component, at) index',
+  )
+  assert.ok(
+    !joined.includes('MIN(at) AS minAt, MAX(at) AS maxAt FROM probes WHERE at >= ? GROUP BY component'),
+    'the span check does not scan probes with the grouped form',
+  )
 })

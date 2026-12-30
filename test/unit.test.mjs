@@ -331,7 +331,7 @@ test('the page reports the overall verdict and shows every component', () => {
   assert.ok(html.includes('s-green'), 'with its state class')
   // Every row is named after the thing watched, never the vantage point: a reader
   // cannot act on "本站", and the two site rows are told apart by CN / Global.
-  assert.ok(html.includes('kiramyao.com'), 'the site row uses its real name')
+  assert.ok(html.includes('>kiramyao.com<'), 'the site row uses its real name')
   assert.ok(html.includes('>CN<') && html.includes('>Global<'), 'and is split by vantage point')
   assert.ok(!html.includes('本站'), 'the vague label is gone')
 })
